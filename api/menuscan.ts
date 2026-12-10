@@ -1,7 +1,8 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node'
 import Anthropic from '@anthropic-ai/sdk'
-import { createClient } from '@supabase/supabase-js'
 import { z } from 'zod'
+import { checkRateLimit, getClientIp } from './_lib/rateLimit'
+import { CONDITION_CONTEXT, sanitizeConditions, sanitizeDishes } from './_lib/menuscanInput'
 
 // Expliciete functie-time-out. De vision-call (fase 1) + de Sonnet-stream (fase 2)
 // kunnen samen tientallen seconden duren; zonder expliciete waarde kan een kort
@@ -29,85 +30,8 @@ const detailItemSchema = z.object({
   waiterQuestions: z.array(z.string().max(500)).max(5),
 })
 
-const RATE_LIMIT = 12 // scans per IP per uur (Supabase)
+const RATE_LIMIT = 12 // requests per IP per uur (Supabase); fase 1 en 2 tellen elk mee
 const MEMORY_LIMIT = 5 // conservatievere noodrem per instantie bij Supabase-outage
-const RATE_WINDOW_MS = 60 * 60 * 1000 // per uur
-
-/**
- * In-memory fallback teller per serverless-instantie.
- * Vercel serverless deelt geen geheugen tussen instanties, dus dit is geen
- * volledige vervanging van Supabase — wel een noodrem bij burst-aanvallen
- * op dezelfde instantie tijdens een Supabase-outage.
- */
-const memFallback = new Map<string, { count: number; resetAt: number }>()
-
-function checkMemoryRateLimit(ip: string): boolean {
-  const now = Date.now()
-  const entry = memFallback.get(ip)
-  if (!entry || entry.resetAt < now) {
-    memFallback.set(ip, { count: 1, resetAt: now + RATE_WINDOW_MS })
-    return true
-  }
-  if (entry.count >= MEMORY_LIMIT) return false
-  entry.count++
-  return true
-}
-
-/**
- * Rate limiting per IP via Supabase. Geen accounts nodig (zie R-007).
- * Bij Supabase-outage: in-memory fallback (MEMORY_LIMIT=5) als noodrem.
- * De Anthropic budget-cap (acties-peter.md A-5) blijft de financiële achtervang.
- * Retourneert true als het request is toegestaan.
- */
-async function checkRateLimit(ip: string): Promise<boolean> {
-  const url = process.env.SUPABASE_URL
-  // Supabase hernoemde de service-role key naar "secret key" (sb_secret_…).
-  // Accepteer beide namen zodat de bestaande Vercel-var werkt.
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY ?? process.env.SUPABASE_SECRET_KEY
-  if (!url || !key) {
-    console.error('menuscan: Supabase env vars ontbreken — in-memory fallback actief')
-    return checkMemoryRateLimit(ip)
-  }
-  try {
-    const supabase = createClient(url, key, { auth: { persistSession: false } })
-    const since = new Date(Date.now() - RATE_WINDOW_MS).toISOString()
-
-    const { count, error } = await supabase
-      .from('rate_limits')
-      .select('*', { count: 'exact', head: true })
-      .eq('ip', ip)
-      .gte('requested_at', since)
-    if (error) throw error
-
-    if ((count ?? 0) >= RATE_LIMIT) return false
-
-    await supabase.from('rate_limits').insert({ ip })
-    // opruimen: oude rijen weghalen zodat de tabel klein blijft
-    await supabase.from('rate_limits').delete().lt('requested_at', since)
-    return true
-  } catch (err) {
-    console.error('menuscan: Supabase rate limit mislukt — in-memory fallback actief:', err)
-    return checkMemoryRateLimit(ip)
-  }
-}
-
-function getClientIp(req: VercelRequest): string {
-  // Vercel's edge-proxy strikt client-aanpasbare x-forwarded-for niet altijd,
-  // maar in de Vercel-architectuur worden BEIDE headers door de proxy gezet en
-  // is de eerste waarde betrouwbaar (proxy plakt de echte client-IP vooraan).
-  const vercelFwd = req.headers['x-vercel-forwarded-for']
-  if (typeof vercelFwd === 'string' && vercelFwd.length > 0) return vercelFwd.split(',')[0].trim()
-  const fwd = req.headers['x-forwarded-for']
-  if (typeof fwd === 'string' && fwd.length > 0) return fwd.split(',')[0].trim()
-  return req.socket?.remoteAddress ?? 'unknown'
-}
-
-const CONDITION_CONTEXT: Record<string, string> = {
-  jicht: 'jicht (vermijd hoog purinegehalte >200mg/100g, alcohol altijd rood)',
-  migraine: 'migraine (vermijd rode wijn, MSG, gerijpte kaas, gecureerd vlees met nitriet)',
-  nierstenen: 'nierstenen (vermijd hoog oxalaat >50mg/100g, hoog natrium)',
-  histamine: 'histamine-intolerantie (vermijd histamine, liberatoren en DAO-blokkers)',
-}
 
 const ALLOWED_ORIGINS = new Set([
   'https://triggermenu.nl',
@@ -129,7 +53,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method === 'OPTIONS') return res.status(200).end()
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' })
 
-  const allowed = await checkRateLimit(getClientIp(req))
+  const allowed = await checkRateLimit(getClientIp(req), RATE_LIMIT, MEMORY_LIMIT)
   if (!allowed) {
     return res.status(429).json({
       error: `Je hebt het maximum van ${RATE_LIMIT} scans per uur bereikt. Probeer het later opnieuw.`,
@@ -151,7 +75,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const validMediaTypes = ['image/jpeg', 'image/png', 'image/gif', 'image/webp']
     const safeMediaType = validMediaTypes.includes(mediaType) ? mediaType : 'image/jpeg'
 
-    const validConditions = (conditions as string[]).filter((c) => c in CONDITION_CONTEXT)
+    const validConditions = sanitizeConditions(conditions)
     if (validConditions.length === 0) {
       return res.status(400).json({ error: 'Geen geldige aandoeningen opgegeven' })
     }
@@ -259,7 +183,7 @@ Antwoord UITSLUITEND als geldig JSON:
       return res.status(400).json({ error: 'Ontbrekende velden voor fase 2' })
     }
 
-    const validConditions2 = (conditions as string[]).filter((c) => c in CONDITION_CONTEXT)
+    const validConditions2 = sanitizeConditions(conditions)
     if (validConditions2.length === 0) {
       return res.status(400).json({ error: 'Geen geldige aandoeningen opgegeven' })
     }
@@ -272,16 +196,12 @@ Antwoord UITSLUITEND als geldig JSON:
       return res.status(400).json({ error: 'Te veel gerechten (max 20)' })
     }
 
-    const dishList = (dishes as Array<{ dish: string; scores: Record<string, { score: number }> }>)
+    // sanitizeDishes: naam max 100 tekens zonder newlines (prompt-injectie),
+    // alleen bekende condition-keys met integer scores 0-3; gooit niet bij null/rommel.
+    const dishList = sanitizeDishes(dishes)
       .map((d) => {
-        // Sanitize dish-naam: max 100 tekens, geen newlines (prompt injection preventie)
-        const safeDish = String(d.dish ?? '').replace(/[\r\n]/g, ' ').slice(0, 100)
-        // Alleen bekende condition-keys en integer scores 0-3 doorlaten
-        const scoreStr = Object.entries(d.scores ?? {})
-          .filter(([k, v]) => k in CONDITION_CONTEXT && Number.isInteger(v.score) && v.score >= 0 && v.score <= 3)
-          .map(([k, v]) => `${k}: ${v.score}`)
-          .join(', ')
-        return `- ${safeDish} (scores: ${scoreStr})`
+        const scoreStr = Object.entries(d.scores).map(([k, v]) => `${k}: ${v}`).join(', ')
+        return `- ${d.dish} (scores: ${scoreStr})`
       })
       .join('\n')
 
