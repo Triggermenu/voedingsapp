@@ -1,7 +1,11 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node'
 import { createClient } from '@supabase/supabase-js'
 
+import { checkRateLimit, getClientIp } from './_lib/rateLimit'
+
 const MAX_LEN = 2000
+const FEEDBACK_RATE_LIMIT = 5 // berichten per IP per uur
+const FEEDBACK_MEMORY_LIMIT = 3 // noodrem per instantie bij Supabase-problemen
 const VALID_TYPES = ['idee', 'probleem', 'item-mist', 'algemeen']
 
 /**
@@ -29,6 +33,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const { message, type, context } = req.body ?? {}
   if (typeof message !== 'string' || message.trim().length === 0) {
     return res.status(400).json({ error: 'Leeg bericht' })
+  }
+
+  // Limiet per IP: voorkomt dat de feedbacktabel, de mailbox en het Resend-quotum
+  // worden volgespamd. Eigen namespace zodat dit niet meetelt voor de menuscan.
+  const allowed = await checkRateLimit(`feedback:${getClientIp(req)}`, FEEDBACK_RATE_LIMIT, FEEDBACK_MEMORY_LIMIT)
+  if (!allowed) {
+    return res.status(429).json({ error: 'Te veel berichten. Probeer het over een uur opnieuw.' })
   }
 
   const trimmed = message.trim().slice(0, MAX_LEN)
