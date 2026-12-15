@@ -9,7 +9,9 @@ on:
 
 jobs:
   ci:
-    runs-on: ubuntu-latest
+    # Vastgepind: ubuntu-latest wijst nu naar 26.04, waar Playwright 1.59 geen
+    # chromium voor installeert. Pas verhogen samen met een Playwright-upgrade.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
 
