@@ -460,8 +460,7 @@ voedingsapp/
 ├── trusted-authors.json         # PR auto-merge whitelist
 └── .github/workflows/
     ├── ci.yml                   # lint, types, unit, e2e, db-validate, source-check
-    ├── auto-merge.yml           # merge bij groen + trusted author
-    └── deploy.yml               # Vercel deploy (auto bij merge main)
+    └── auto-merge.yml           # merge bij groen + trusted author
 ```
 
 ---
